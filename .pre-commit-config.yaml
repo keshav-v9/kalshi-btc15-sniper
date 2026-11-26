@@ -1,0 +1,17 @@
+# Install once: uvx pre-commit install
+repos:
+  - repo: https://github.com/gitleaks/gitleaks
+    rev: v8.21.2
+    hooks:
+      - id: gitleaks
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.7.4
+    hooks:
+      - id: ruff
+  - repo: local
+    hooks:
+      - id: no-frozen-edits
+        name: frozen config and preregistration are immutable once committed
+        entry: bash -c 'for f in config/frozen_v1.yaml docs/preregistration.md; do if git cat-file -e HEAD:$f 2>/dev/null && ! git diff --cached --quiet -- $f; then echo "refusing to modify $f"; exit 1; fi; done'
+        language: system
+        pass_filenames: false
