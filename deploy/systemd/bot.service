@@ -1,0 +1,18 @@
+[Unit]
+Description=KXBTC15M sniper bot (mode from .env / config; paper by default)
+After=network-online.target chrony.service
+Wants=network-online.target
+
+[Service]
+User=sniper
+WorkingDirectory=/home/sniper/app
+EnvironmentFile=-/home/sniper/app/.env
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/home/sniper/app/data /home/sniper/app
+ExecStart=/home/sniper/.local/bin/uv run python -m sniper.app
+
+[Install]
+WantedBy=multi-user.target

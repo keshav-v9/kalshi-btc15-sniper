@@ -1,0 +1,13 @@
+[Unit]
+Description=Nightly Parquet conversion, daily report and backup
+
+[Service]
+Type=oneshot
+User=sniper
+WorkingDirectory=/home/sniper/app
+EnvironmentFile=-/home/sniper/app/.env
+ExecStartPre=/bin/mkdir -p data/reports
+ExecStart=/home/sniper/.local/bin/uv run python -m recorder.to_parquet
+ExecStart=/bin/bash -c '/home/sniper/.local/bin/uv run python -m sniper.ops.report > data/reports/$(date -u -d yesterday +%%F).txt 2>&1 || true'
+# Backup (set BACKUP_BUCKET in .env, e.g. gs://my-sniper-backup):
+ExecStart=/bin/bash -c 'if [ -n "$BACKUP_BUCKET" ]; then gcloud storage rsync -r data/parquet "$BACKUP_BUCKET/parquet"; fi'
