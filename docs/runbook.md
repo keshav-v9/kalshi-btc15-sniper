@@ -45,3 +45,10 @@ VM with `deploy/setup_vm.sh`.
 ## Deploys
 Tag every live version (`git tag v1.0.x`). Each deploy goes paper -> live, never
 straight to live. Keep the previous tag ready to roll back.
+
+## Keeping secrets out of git (the repo is public)
+Keys live only in `.env` and outside the repo (`*.key`, `*.pem`); both are git-ignored.
+A pre-commit hook (`scripts/check_secrets.py`) refuses commits containing private keys,
+Discord/Telegram tokens, webhook URLs, key IDs, personal emails or home-folder paths, and
+any `.env`, key, ledger or `data/` file. Enable it once per clone:
+`git config core.hooksPath .githooks`. Scan everything: `python3 scripts/check_secrets.py --all`.
