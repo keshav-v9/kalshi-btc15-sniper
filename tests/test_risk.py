@@ -48,11 +48,35 @@ def test_kill_file(g, tmp_path):
     assert g.review(intent()).reason == "killed:kill_file"
 
 
-def test_ws_dead_kills_after_5s(g):
+def test_ws_drop_pauses_then_resumes_by_itself(g):
     g.on_ws_state(False)
+    assert g.review(intent()).reason == "kalshi_ws_down"  # blocks at once
+    g.clock.advance(3600 * S)  # a long outage still never latches a kill
+    assert g.review(intent()).reason == "kalshi_ws_down" and g.killed_reason is None
+    g.on_ws_state(True)
+    assert g.review(intent()).reason == "kalshi_ws_recovering"  # books re-snapshot first
+    g.clock.advance(59 * S)
+    assert g.review(intent()).reason == "kalshi_ws_recovering"
+    g.clock.advance(2 * S)
     assert g.review(intent()).reason == "ok"
-    g.clock.advance(6 * S)
-    assert g.review(intent()).reason == "killed:kalshi_ws_dead"
+
+
+def test_ws_flap_restarts_the_wait(g):
+    g.on_ws_state(False)
+    g.on_ws_state(True)
+    g.clock.advance(50 * S)
+    g.on_ws_state(False)
+    g.on_ws_state(True)  # dropped again: the 60 s wait starts over
+    g.clock.advance(30 * S)
+    assert g.review(intent()).reason == "kalshi_ws_recovering"
+    g.clock.advance(31 * S)
+    assert g.review(intent()).reason == "ok"
+
+
+def test_ws_drop_does_not_hide_a_kill(g, tmp_path):
+    g.on_ws_state(False)
+    (tmp_path / "KILL").write_text("")
+    assert g.review(intent()).reason == "killed:kill_file"
 
 
 def test_too_few_venues_blocks_without_latching(g):
@@ -127,3 +151,98 @@ def test_state_roundtrip(g, tmp_path):
     g2 = RiskGuard(Config(), SimClock(T0), 10_000.0, kill_file=str(tmp_path / "KILL"))
     g2.load_state(g.to_state())
     assert g2.halted_reason == "weekly_drawdown" and g2.bankroll == 8000.0
+
+
+def _tiny(tmp_path, bankroll=48.0, stop_after=4):
+    from sniper.config import load_config
+
+    cfg = load_config("config/live_tiny.yaml", env={})
+    cfg = replace(cfg, risk=replace(cfg.risk, stop_if_negative_after_trades=stop_after))
+    return cfg, RiskGuard(cfg, SimClock(T0), bankroll, kill_file=str(tmp_path / "KILL"))
+
+
+def test_live_tiny_config_is_small_and_on_prod():
+    from sniper.config import load_config
+
+    cfg = load_config("config/live_tiny.yaml", env={})
+    assert (cfg.env, cfg.mode, cfg.index.source) == ("prod", "live", "kalshi_brti")
+    assert cfg.sizing.fixed_contracts == 4 and cfg.sizing.max_contracts == 4
+    assert cfg.risk.stop_if_negative_after_trades is None  # owner chose the standard limits
+    assert cfg.paths.ledger == "data/live/ledger.sqlite"
+
+
+def test_live_tiny_fits_four_contracts_at_97c_but_never_five(tmp_path):
+    _, g = _tiny(tmp_path, bankroll=48.0)
+    v = g.review(intent(400, 9700))
+    assert v.reason == "ok" and v.approved.count_cc == 400
+    assert g.review(intent(500, 9700)).reason == "order_size_over_max"
+    g.bankroll = 40.0  # after losses the budget shrinks: 4 @ 97c no longer fits, so it buys 3
+    v = g.review(intent(400, 9700))
+    assert v.reason == "shrunk:max_risk_per_window" and v.approved.count_cc == 300
+
+
+def test_live_tiny_daily_stop_after_two_four_contract_losses(tmp_path):
+    _, g = _tiny(tmp_path, bankroll=48.0, stop_after=None)
+    g.record_settlement("A", -3.42)  # 4 @ 85c + fee
+    assert g.review(intent(400, 9000)).reason == "ok"
+    g.record_settlement("B", -3.42)
+    assert g.review(intent(400, 9000)).reason == "daily_loss_limit"
+
+
+def test_live_tiny_weekly_halt_after_about_three_net_losses(tmp_path):
+    _, g = _tiny(tmp_path, bankroll=48.0, stop_after=None)
+    g.record_settlement("A", -3.55)  # 4 @ 88c + fee
+    g.record_settlement("B", -3.55)
+    assert g.halted_reason is None  # two losses: only the daily stop
+    g.record_settlement("C", -3.55)  # -$10.65 >= 22% of $48 ($10.56)
+    assert g.halted_reason == "weekly_drawdown"
+
+
+def test_stop_rule_waits_for_four_trades(tmp_path):
+    _, g = _tiny(tmp_path)
+    g.record_settlement("A", -0.92)  # an early loss alone does not stop it...
+    assert g.killed_reason is None and g.trades_settled == 1
+    g.record_settlement("B", 0.05)
+    g.record_settlement("C", 0.05)
+    g.record_settlement("D", 0.05)  # ...but still negative at trade 4 does, for good
+    assert g.killed_reason == "negative_after_4_trades"
+    assert g.review(intent(100, 9000)).reason == "killed:negative_after_4_trades"
+    g.record_settlement("E", 5.0)  # a later win does not un-kill it
+    assert g.killed_reason == "negative_after_4_trades"
+
+
+def test_stop_rule_fires_on_first_negative_after_four(tmp_path):
+    _, g = _tiny(tmp_path)
+    for t in "ABCD":
+        g.record_settlement(t, 0.08)
+    assert g.killed_reason is None  # +$0.32 after 4
+    g.record_settlement("E", -0.92)  # -$0.60 total at trade 5
+    assert g.killed_reason == "negative_after_5_trades"
+
+
+def test_stop_rule_survives_restart(tmp_path):
+    _, g = _tiny(tmp_path)
+    for t in "ABC":
+        g.record_settlement(t, -0.3)
+    saved = g.to_state()
+    _, g2 = _tiny(tmp_path, bankroll=47.0)  # live restart re-reads the balance
+    g2.load_state({k: v for k, v in saved.items() if k != "bankroll"})
+    assert g2.trades_settled == 3 and abs(g2.total_pnl + 0.9) < 1e-9
+    g2.record_settlement("D", 0.1)
+    assert g2.killed_reason == "negative_after_4_trades"
+
+
+def test_stop_rule_off_by_default(g):
+    for t in "ABCDEF":
+        g.record_settlement(t, -1.0)
+    assert g.killed_reason is None
+
+
+
+
+def test_restart_clears_a_retired_ws_kill_but_no_other(tmp_path):
+    for reason, expected in (("kalshi_ws_dead", None), ("too_many_rejects", "too_many_rejects"),
+                             ("kill_file", "kill_file"), ("order_outcome_unknown", "order_outcome_unknown")):
+        g = RiskGuard(Config(), SimClock(T0), 100.0, kill_file=str(tmp_path / "KILL"))
+        g.load_state({"killed_reason": reason})
+        assert g.killed_reason == expected

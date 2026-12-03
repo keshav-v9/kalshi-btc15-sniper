@@ -38,6 +38,8 @@ class RiskGuard:
         self.week = utc_week(now_s)
         self.week_peak = bankroll_usd
         self.consecutive_losses = 0
+        self.trades_settled = 0  # lifetime, persisted: feeds stop_if_negative_after_trades
+        self.total_pnl = 0.0
         self.pause_until_s = 0.0
         self.halted_reason: str | None = None  # manual review required
         self.day_halt = False
@@ -48,6 +50,7 @@ class RiskGuard:
         # health inputs, updated by the app / replay driver
         self.ws_connected = True
         self.ws_down_since_s: float | None = None
+        self.ws_up_since_s: float | None = None  # set on reconnect: starts the resume wait
         self.live_venues = 99
         self.clock_drift_ms = 0.0
         self.unknown_position = False
@@ -57,6 +60,8 @@ class RiskGuard:
         return self.clock.now_ns() / NS_PER_S
 
     def on_ws_state(self, connected: bool) -> None:
+        if connected and not self.ws_connected:
+            self.ws_up_since_s = self._now_s()
         self.ws_connected = connected
         if connected:
             self.ws_down_since_s = None
@@ -128,6 +133,11 @@ class RiskGuard:
             self.day_halt = True
         if self.week_peak - self.bankroll >= r.max_weekly_dd_pct * self.week_peak:
             self.halted_reason = "weekly_drawdown"
+        self.trades_settled += 1
+        self.total_pnl += pnl_usd
+        n = r.stop_if_negative_after_trades
+        if n is not None and self.trades_settled >= n and self.total_pnl < -1e-9:
+            self.kill(f"negative_after_{self.trades_settled}_trades")
 
     # ---- the gate -----------------------------------------------------------------
     def blocking_reason(self) -> str | None:
@@ -137,8 +147,6 @@ class RiskGuard:
         now = self._now_s()
         if self.kill_file.exists():
             self.kill("kill_file")
-        if not self.ws_connected and self.ws_down_since_s is not None and now - self.ws_down_since_s > r.ws_dead_s:
-            self.kill("kalshi_ws_dead")
         if self.live_venues < self.cfg.entry.min_live_venues:
             return "too_few_live_venues"  # transient: blocks, does not latch
         if abs(self.clock_drift_ms) > r.max_clock_drift_ms:
@@ -151,6 +159,12 @@ class RiskGuard:
             return "daily_loss_limit"
         if now < self.pause_until_s:
             return "consecutive_loss_pause"
+        # Transient, never latched: Wi-Fi drops on a laptop are routine. Trading resumes by
+        # itself once the socket has been back for ws_resume_after_s.
+        if not self.ws_connected:
+            return "kalshi_ws_down"
+        if self.ws_up_since_s is not None and now - self.ws_up_since_s < r.ws_resume_after_s:
+            return "kalshi_ws_recovering"
         if len(self.open_positions) >= r.max_open_positions:
             return "max_open_positions"
         return None
@@ -188,13 +202,20 @@ class RiskGuard:
             "bankroll": self.bankroll, "day": self.day, "day_start_bankroll": self.day_start_bankroll,
             "week": self.week, "week_peak": self.week_peak, "consecutive_losses": self.consecutive_losses,
             "pause_until_s": self.pause_until_s, "halted_reason": self.halted_reason, "day_halt": self.day_halt,
-            "killed_reason": self.killed_reason,
+            "killed_reason": self.killed_reason, "trades_settled": self.trades_settled,
+            "total_pnl": self.total_pnl,
         }
+
+    # Kill reasons that are no longer kills: a dropped Kalshi socket now pauses entries
+    # (kalshi_ws_down) and resumes by itself, so an old latched one must not block forever.
+    RETIRED_KILLS = frozenset({"kalshi_ws_dead"})
 
     def load_state(self, st: dict) -> None:
         for k, v in st.items():
             if hasattr(self, k):
                 setattr(self, k, v)
+        if self.killed_reason in self.RETIRED_KILLS:
+            self.killed_reason = None
         self._roll_periods()
 
     @property

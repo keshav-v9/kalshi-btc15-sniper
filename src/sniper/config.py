@@ -80,11 +80,17 @@ class Risk:
     consecutive_loss_pause_s: float = 7200
     max_orders_per_window: int = 2
     max_open_positions: int = 1
-    ws_dead_s: float = 5
+    ws_dead_s: float = 5  # legacy: a dropped Kalshi socket used to latch a kill after this long
+    # A dropped Kalshi socket blocks entries at once (never latches) and keeps blocking for
+    # this long after it reconnects, so books are re-snapshotted before trading resumes.
+    ws_resume_after_s: float = 60
     max_clock_drift_ms: float = 250
     max_rejects: int = 3
     reject_window_s: float = 600
     kill_file: str = "KILL"
+    # Kill (latched) once this many trades have settled and total P&L is below zero.
+    # None = off. The tiny live run sets 4.
+    stop_if_negative_after_trades: int | None = None
 
 
 @dataclass(frozen=True)

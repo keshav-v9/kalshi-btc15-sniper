@@ -1,0 +1,91 @@
+# Small live run on prod: a fixed handful of contracts per trade, started only by
+# scripts/live.sh. Same strategy and thresholds as default.yaml; losses are capped by
+# the guard limits below (daily stop, consecutive-loss pause, weekly halt for review).
+env: prod
+series: KXBTC15M
+mode: live
+
+entry:
+  secs_left_min: 15
+  secs_left_max: 90
+  price_min_cents: 85
+  price_max_cents: 97
+  min_edge_cents: 2.0
+  min_z: 1.0
+  max_spread_cents: 3
+  min_live_venues: 3
+  max_feed_staleness_ms: 2000
+  max_book_staleness_ms: 1000
+
+index:
+  # proxy        = rebuild BRTI from constituent exchanges (spec v1 median mid)
+  # kalshi_brti  = use the BRTI value Kalshi streams on its cfbenchmarks_value channel
+  # Both are always recorded. See docs/spec.md "API reality check".
+  source: kalshi_brti      # same index the paper bot uses
+  outlier_pct: 0.005       # drop venues > 0.5% from the median
+  venues: [coinbase, kraken, bitstamp, gemini, bullish, cryptocom]
+
+model:
+  dist: normal             # normal | student_t
+  t_dof: 5
+  vol_return_s: 5
+  vol_halflife_s: 300
+  vol_slow_window_s: 3600
+  vol_blend_fast: 0.7
+  vol_floor_pctile: 10
+  vol_floor_lookback_s: 604800
+  vol_min_per_s_usd: 0.5   # absolute floor until a week of history exists
+  jump_sigma: 5
+  jump_inflate: 1.5
+  jump_guard_s: 120
+  proxy_delta_usd: null    # measured in notebook 01; model refuses to trade while null in live mode
+  proxy_delta_default_usd: 5.0
+
+sizing:
+  fixed_contracts: 4       # four contracts per trade
+  kelly_fraction: 0.25
+  max_risk_pct_per_window: 0.085  # sized so the fixed contract count fits at 97c, one more never does
+  max_contracts: 4
+
+risk:
+  max_daily_loss_pct: 0.14     # stops for the day after about 2 losses
+  max_weekly_dd_pct: 0.22     # about 3 net losses off the week's peak: halt for review
+  max_consecutive_losses: 4
+  consecutive_loss_pause_s: 7200
+  max_orders_per_window: 2
+  max_open_positions: 1
+  ws_dead_s: 5
+  max_clock_drift_ms: 250
+  max_rejects: 3
+  reject_window_s: 600
+  kill_file: KILL
+  stop_if_negative_after_trades: null   # off: the standard limits apply instead
+
+blackouts:
+  macro_minutes: 10
+  calendar_file: config/macro_calendar.csv
+  # Kalshi weekly maintenance, America/New_York local time (per market pages).
+  maintenance_weekday: 3   # Thursday (Mon=0). Verify against GET /exchange/schedule.
+  maintenance_start: "03:00"
+  maintenance_end: "05:00"
+
+fees:
+  taker_coeff: 0.07
+  maker_coeff: 0.0         # KXBTC15M fee_type=quadratic (no maker fee); re-verify before live
+  rounding_usd: 0.01
+
+exec:
+  order_timeout_s: 2.0
+  self_trade_prevention: taker_at_cross
+
+sim:
+  latency_ms: 150
+  queue_share: 0.5
+
+kalshi:
+  rest_rate_per_s: 8       # token bucket below the Basic-tier limit
+  ws_update_interval_ms: 0 # real-time order book deltas
+
+paths:
+  data_dir: data
+  ledger: data/live/ledger.sqlite
