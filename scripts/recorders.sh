@@ -6,8 +6,10 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 VENUES="coinbase kraken bitstamp gemini bullish cryptocom"
 mkdir -p data/logs
+# A manual stop leaves data/.stopped-recorders, so scripts/autostart.sh won't restart it.
 case "${1:-status}" in
   start)
+    rm -f data/.stopped-recorders
     for v in $VENUES; do
       if ! pgrep -f "recorder.record_spot --venue $v" >/dev/null; then
         nohup uv run python -m recorder.record_spot --venue "$v" </dev/null >>"data/logs/spot-$v.log" 2>&1 &
@@ -20,6 +22,7 @@ case "${1:-status}" in
     fi
     sleep 3; "$0" status ;;
   stop)
+    touch data/.stopped-recorders
     pkill -INT -f "recorder.record_" || true
     for _ in $(seq 1 20); do pgrep -f "recorder.record_" >/dev/null || break; sleep 0.5; done
     pkill -TERM -f "recorder.record_" 2>/dev/null || true  # anything still alive after 10 s

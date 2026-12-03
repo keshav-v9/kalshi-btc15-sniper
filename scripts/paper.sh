@@ -6,14 +6,17 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 mkdir -p data/logs data/paper
+# A manual stop leaves data/.stopped-paper, so scripts/autostart.sh won't restart it.
 case "${1:-status}" in
   start)
+    rm -f data/.stopped-paper
     if ! pgrep -f "sniper.app --mode paper" >/dev/null; then
       ENV=prod MODE=paper INDEX_SOURCE="${INDEX_SOURCE:-kalshi_brti}" LEDGER_PATH=data/paper/ledger.sqlite \
         nohup uv run python -m sniper.app --mode paper --bankroll 500 </dev/null >>data/logs/paper.log 2>&1 &
     fi
     sleep 3; "$0" status ;;
   stop)
+    touch data/.stopped-paper
     pkill -INT -f "sniper.app --mode paper" || true
     for _ in $(seq 1 20); do pgrep -f "sniper.app --mode paper" >/dev/null || break; sleep 0.5; done
     "$0" status ;;
