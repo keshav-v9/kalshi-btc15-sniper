@@ -16,6 +16,7 @@ import argparse
 import html
 import json
 import re
+import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -194,13 +195,94 @@ def summary(ledger: Ledger, mode: str, n_win: int, trend: dict | None) -> list[s
                 if v.startswith("makes"):
                     edges.append("the late trend")
     if edges:
-        out.append(f"- **Bottom line:** {', '.join(edges)} look profitable. Keep paper trading to confirm before any real money.")
+        out.append(f"- **Bottom line:** {', '.join(edges)} look profitable so far. Keep collecting data before trusting it or trading bigger.")
     else:
-        out.append("- **Bottom line:** nothing has shown a real edge yet. Keep paper trading; no real money.")
+        out.append("- **Bottom line:** nothing has shown a real edge yet. Keep collecting data; don't trade bigger.")
     return out + [""]
 
 
-def build(ledger: Ledger, mode: str = "paper", trend_path: Path | None = TREND_STUDY) -> str:
+LIVE_LEDGER = Path("data/live/ledger.sqlite")
+HEARTBEAT_MAX_AGE_S = 180  # the bot writes one every minute
+
+
+def live_status(path: Path | None, now_s: float | None = None) -> dict | None:
+    """Real-money trades from the live bot's ledger, opened read-only (None if no live run yet)."""
+    if path is None or not Path(path).exists():
+        return None
+    con = sqlite3.connect(f"file:{Path(path).resolve()}?mode=ro", uri=True)
+    try:
+        rows = con.execute(
+            "SELECT ticker, outcome, result, filled_cc, avg_price_pp, fee_usd, pnl_usd, close_ts FROM settlements "
+            "WHERE filled_cc > 0 ORDER BY close_ts").fetchall()
+        keys = ("ticker", "outcome", "result", "filled_cc", "avg_price_pp", "fee_usd", "pnl_usd", "close_ts")
+        settled = [dict(zip(keys, r, strict=True)) for r in rows]
+        done = {t["ticker"] for t in settled}
+        open_ = [{"ticker": t, "filled_cc": cc, "avg_price_pp": px, "fee_usd": fee}
+                 for t, cc, px, fee in con.execute(
+                     "SELECT ticker, SUM(filled_cc), MAX(avg_price_pp), SUM(CAST(fee_usd AS REAL)) FROM orders "
+                     "WHERE filled_cc > 0 GROUP BY ticker").fetchall() if t not in done]
+        st = con.execute("SELECT v FROM kv WHERE k = 'risk_state'").fetchone()
+        beat = con.execute("SELECT v FROM kv WHERE k = 'heartbeat'").fetchone()
+    except sqlite3.OperationalError:  # tables not created yet
+        return {"settled": [], "open": [], "stopped": None, "bankroll": None, "running": False}
+    finally:
+        con.close()
+    state = json.loads(st[0]) if st else {}
+    stopped = state.get("killed_reason") or state.get("halted_reason") or ("daily loss limit" if state.get("day_halt")
+                                                                          else None)
+    now_s = datetime.now(tz=UTC).timestamp() if now_s is None else now_s
+    running = bool(beat) and now_s - float(json.loads(beat[0])) <= HEARTBEAT_MAX_AGE_S
+    return {"settled": settled, "open": open_, "stopped": stopped, "bankroll": state.get("bankroll"),
+            "running": running}
+
+
+def _live_summary(live: dict | None) -> list[str]:
+    if live is None:
+        return []
+    now = "🟢 **RUNNING**" if live["running"] else "🔴 **NOT RUNNING**"
+    return [f"- **Live bot:** {now}"] + _live_money(live)
+
+
+def _live_money(live: dict) -> list[str]:
+    s = live["settled"]
+    if not s:
+        extra = f", {len(live['open'])} waiting to settle" if live["open"] else ""
+        return [f"- **Real money:** no settled trades yet{extra}."]
+    wins = sum(t["result"] == t["outcome"] for t in s)
+    total = sum(t["pnl_usd"] for t in s)
+    stop = f" Stopped: {live['stopped']}." if live["stopped"] else ""
+    return [f"- **Real money:** {len(s)} trades, {wins} won, {len(s) - wins} lost, total **${total:+.2f}**.{stop}"]
+
+
+def _live_section(live: dict | None) -> list[str]:
+    if live is None:
+        return []
+    out = ["## Real-money trades", ""]
+    s, o = live["settled"], live["open"]
+    total = sum(t["pnl_usd"] for t in s)
+    wins = sum(t["result"] == t["outcome"] for t in s)
+    if live["stopped"]:
+        status = f"stopped ({live['stopped']})"
+    else:
+        status = "running, allowed to trade" if live["running"] else "not running"
+    out += [f"- Settled trades: **{len(s)}** ({wins} won, {len(s) - wins} lost); total P&L **${total:+.2f}**",
+            f"- Waiting to settle: {len(o)}; bot status: {status}", ""]
+    if not s and not o:
+        return out + ["No real trades yet. It uses the same rules as the paper bot, so expect a few per day.", ""]
+    out += ["| Close (UTC) | Market | Side | Contracts | Price | Fee | Result | P&L |",
+            "|---|---|---|---|---|---|---|---|"]
+    for t in o:
+        out.append(f"| open | {t['ticker']} | | {t['filled_cc'] / 100:g} | {t['avg_price_pp'] / 100:.1f}c | "
+                   f"${float(t['fee_usd']):.2f} | pending | |")
+    for t in reversed(s):
+        out.append(f"| {datetime.fromtimestamp(t['close_ts'], tz=UTC):%m-%d %H:%M} | {t['ticker']} | {t['outcome']} | "
+                   f"{t['filled_cc'] / 100:g} | {t['avg_price_pp'] / 100:.1f}c | ${float(t['fee_usd']):.2f} | "
+                   f"{t['result']} | ${t['pnl_usd']:+.2f} |")
+    return out + [""]
+
+
+def build(ledger: Ledger, mode: str = "paper", trend_path: Path | None = TREND_STUDY,
+          live_path: Path | None = LIVE_LEDGER) -> str:
     now = datetime.now(tz=UTC).strftime("%Y-%m-%d %H:%M UTC")
     # Only windows the model priced against a live market (a valid book gives a mid):
     # discovery also loads already-settled markets, and a dead feed leaves no mid.
@@ -210,7 +292,10 @@ def build(ledger: Ledger, mode: str = "paper", trend_path: Path | None = TREND_S
     span = (f"{datetime.fromtimestamp(t0, tz=UTC):%Y-%m-%d %H:%M} to {datetime.fromtimestamp(t1, tz=UTC):%Y-%m-%d %H:%M} UTC"
             if n_win else "none yet")
     out = [f"# Paper scorecard ({now})", "", f"Settled windows watched: **{n_win}** ({span})", ""]
-    out += summary(ledger, mode, n_win, _load_trend(trend_path))
+    live = live_status(live_path)
+    box = summary(ledger, mode, n_win, _load_trend(trend_path))
+    out += box[:2] + _live_summary(live) + box[2:]
+    out += _live_section(live)
 
     out += ["## 1. Model accuracy vs the market (lower Brier is better)", "",
             "| Seconds left | Snapshots | Brier model | Brier mid | Model better? |", "|---|---|---|---|---|"]
@@ -329,7 +414,15 @@ th{{background:var(--head);font-weight:600}} tr.win td{{background:var(--win)}}
 .summary h2{{margin-top:14px}} .summary li{{margin:4px 0}}
 </style></head><body>
 {chr(10).join(body)}
-<p class="note">Refreshes every {refresh_s} s. Rewritten by the paper bot every 5 minutes.</p>
+<p class="note">Refreshes every {refresh_s} s. Rewritten by the paper bot every minute.</p>
+<script>
+// If the page stops being rewritten (computer asleep or restarted), its statuses are old.
+if (Date.now() / 1000 - {int(datetime.now(tz=UTC).timestamp())} > {HEARTBEAT_MAX_AGE_S}) {{
+  document.body.insertAdjacentHTML("afterbegin",
+    '<p class="summary">⚠️ <b>This page is out of date</b>, so the bot statuses below may be wrong. ' +
+    'The paper bot is probably not running.</p>');
+}}
+</script>
 </body></html>"""
 
 

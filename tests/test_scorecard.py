@@ -120,3 +120,76 @@ def test_summary_with_paper_trades():
         text = build(led, "paper", trend_path=None)
     assert "- **Paper trades:** " in text and "per contract:" in text
     assert "Too early to trust." in text  # 6 windows is far below the threshold
+
+
+def _live_ledger(tmp_path):
+    led = Ledger(tmp_path / "live.sqlite", "live")
+    for i, (res, pnl) in enumerate([("yes", 0.08), ("no", -0.92)]):
+        led.write("orders", {"client_order_id": f"c{i}", "ticker": f"T{i}", "status": "filled", "filled_cc": 100,
+                             "avg_price_pp": 9100, "fee_usd": "0.01", "ack_latency_ms": 80.0, "error": None})
+        led.write("settlements", {"ticker": f"T{i}", "result": res, "outcome": "yes", "filled_cc": 100,
+                                  "avg_price_pp": 9100, "fee_usd": "0.01", "pnl_usd": pnl, "close_ts": 1_796_000_000 + i})
+    led.write("orders", {"client_order_id": "c9", "ticker": "T9", "status": "filled", "filled_cc": 100,
+                         "avg_price_pp": 9300, "fee_usd": "0.01", "ack_latency_ms": 80.0, "error": None})
+    led.kv_set("risk_state", {"killed_reason": None, "halted_reason": None, "day_halt": False, "bankroll": 47.07})
+    led.close()
+    return tmp_path / "live.sqlite"
+
+
+def test_real_money_section(tmp_path):
+    from sniper.ops.scorecard import live_status
+
+    path = _live_ledger(tmp_path)
+    live = live_status(path)
+    assert [t["ticker"] for t in live["settled"]] == ["T0", "T1"]
+    assert [t["ticker"] for t in live["open"]] == ["T9"]  # filled, not yet settled
+    text = build(Ledger(tmp_path / "p.sqlite", "paper"), "paper", trend_path=None, live_path=path)
+    assert "- **Real money:** 2 trades, 1 won, 1 lost, total **$-0.84**." in text
+    assert "## Real-money trades" in text
+    assert "| open | T9 | | 1 |" in text and "bot status: not running" in text
+    assert text.index("Real money:") < text.index("Model accuracy:")  # leads the summary box
+
+
+def test_real_money_section_shows_a_stop(tmp_path):
+    from sniper.ops.scorecard import live_status
+
+    path = _live_ledger(tmp_path)
+    led = Ledger(path, "live")
+    led.kv_set("risk_state", {"killed_reason": "too_many_rejects"})
+    led.close()
+    assert live_status(path)["stopped"] == "too_many_rejects"
+    text = build(Ledger(tmp_path / "p.sqlite", "paper"), "paper", trend_path=None, live_path=path)
+    assert "Stopped: too_many_rejects." in text and "stopped (too_many_rejects)" in text
+
+
+def test_no_live_run_means_no_section(tmp_path):
+    text = build(Ledger(tmp_path / "p.sqlite", "paper"), "paper", trend_path=None, live_path=tmp_path / "none.sqlite")
+    assert "Real money" not in text and "Real-money" not in text
+    assert not (tmp_path / "none.sqlite").exists()  # read-only: never creates the live ledger
+
+
+def test_live_bot_running_indicator(tmp_path):
+    import time
+
+    from sniper.ops.scorecard import live_status
+
+    path = _live_ledger(tmp_path)
+    assert live_status(path)["running"] is False  # never wrote a heartbeat
+
+    def beat(ts):
+        led = Ledger(path, "live")
+        led.kv_set("heartbeat", ts)
+        led.close()
+
+    beat(1000)
+    assert live_status(path, now_s=1060)["running"] is True
+    assert live_status(path, now_s=1181)["running"] is False  # missed three beats
+    beat(0)  # clean stop
+    assert live_status(path, now_s=1060)["running"] is False
+
+    def page():
+        return build(Ledger(tmp_path / "p.sqlite", "paper"), "paper", trend_path=None, live_path=path)
+
+    assert "**Live bot:** 🔴 **NOT RUNNING**" in page()
+    beat(int(time.time()))
+    assert "**Live bot:** 🟢 **RUNNING**" in page() and "running, allowed to trade" in page()

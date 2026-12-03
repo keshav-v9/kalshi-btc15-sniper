@@ -163,3 +163,26 @@ async def test_dead_background_task_stops_the_bot(tmp_path, monkeypatch):
     assert a.stop.is_set() and sent and "TASK DIED" in sent[0]
     await a.rest.aclose()
     a.ledger.close()
+
+
+async def test_paper_bot_never_posts_phone_alerts(tmp_path, monkeypatch):
+    monkeypatch.setenv("DISCORD_WEBHOOK_URL", "https://example.invalid/hook")
+    a = _paper_app(tmp_path, monkeypatch, "d")
+    assert not a.alerts.configured
+    await a.rest.aclose()
+    a.ledger.close()
+
+
+async def test_settled_trade_sends_an_alert(tmp_path, monkeypatch):
+    a = _paper_app(tmp_path, monkeypatch, "e")
+    a.guard = RiskGuard(a.cfg, a.clock, 50.0, kill_file="/nonexistent")
+    sent = []
+    a.alerts.send = sent.append
+    a.guard.record_settlement("X", 0.08)
+    a._sink("settlements", {"ticker": "X", "result": "yes", "outcome": "yes", "filled_cc": 100,
+                            "avg_price_pp": 9100, "fee_usd": "0.01", "pnl_usd": 0.08, "close_ts": 900})
+    a._sink("settlements", {"ticker": "Y", "result": "no", "outcome": None, "filled_cc": 0,
+                            "avg_price_pp": 0, "fee_usd": "0", "pnl_usd": 0.0, "close_ts": 1800})
+    assert sent == ["✅ WON +$0.08 on X (1 YES @ 91.0c). Total +$0.08 over 1 trade."]
+    await a.rest.aclose()
+    a.ledger.close()

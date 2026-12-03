@@ -33,7 +33,7 @@ from sniper.exec.sim_order_manager import SimOrderManager
 from sniper.feeds.spot import ADAPTERS
 from sniper.feeds.spot.base import run_spot_feed
 from sniper.ledger.store import Ledger
-from sniper.ops.alerts import Alerter
+from sniper.ops.alerts import Alerter, settlement_message
 from sniper.ops.clockcheck import async_offset_ms
 from sniper.ops.report import daily_report
 from sniper.ops.scorecard import write_reports
@@ -62,7 +62,9 @@ class App:
         self.cfg = cfg
         self.clock = WallClock()
         self.ledger = Ledger(cfg.paths.ledger, cfg.mode)
-        self.alerts = Alerter(prefix=f"[{cfg.env}/{cfg.mode}] ")
+        # Phone alerts (Discord/Telegram) are for real money only; paper alerts stay in the log.
+        alert_env = None if cfg.mode == "live" else {}
+        self.alerts = Alerter(env=alert_env, prefix=f"[{cfg.env}/{cfg.mode}] ")
         self.signer = Signer.from_env(lambda: time.time_ns() // 1_000_000)
         self.rest = KalshiRest(cfg.rest_base, self.signer, rate_per_s=cfg.kalshi.rest_rate_per_s)
         self.bankroll_arg = bankroll
@@ -92,7 +94,7 @@ class App:
         saved = self.ledger.kv_get("risk_state")
         if saved:
             self.guard.load_state({k: v for k, v in saved.items() if k != "bankroll" or cfg.mode == "paper"})
-        self.engine = Engine(cfg, self.clock, self.guard, sink=self.ledger.write,
+        self.engine = Engine(cfg, self.clock, self.guard, sink=self._sink,
                              blackouts=BlackoutCalendar.from_config(cfg.blackouts))
         self.ws = KalshiWS(cfg.ws_url, self.signer, on_message=self._on_kalshi, on_gap=self.engine.invalidate_books,
                            on_state=self.guard.on_ws_state, update_interval_ms=cfg.kalshi.ws_update_interval_ms)
@@ -105,6 +107,11 @@ class App:
             self.alerts.send(f"FEE SCHEDULE CHANGED: {series.get('fee_type')} x{series.get('fee_multiplier')}; halting")
             self.guard.kill("fee_schedule_changed")
         self.alerts.send(f"bot start, bankroll ${bankroll:.2f}, index={cfg.index.source}")
+
+    def _sink(self, table: str, row: dict) -> None:
+        self.ledger.write(table, row)
+        if table == "settlements" and row.get("filled_cc", 0) > 0:
+            self.alerts.send(settlement_message(row, self.guard.total_pnl, self.guard.trades_settled))
 
     def _write_ahead(self, coid: str, intent) -> None:
         self.ledger.write_intent(coid, intent, self.clock.now_ns())
@@ -222,7 +229,9 @@ class App:
             if du.used / du.total > 0.8:
                 self.alerts.send(f"disk {du.used / du.total:.0%} full")
             self.ledger.kv_set("risk_state", self.guard.to_state())
-            if int(time.time() // 60) % 5 == 0:
+            self.ledger.kv_set("heartbeat", int(time.time()))  # the scorecard's "is it running?"
+            # One page, written by the paper bot; it reads the live ledger for the real-trades section.
+            if self.cfg.mode == "paper":
                 try:
                     write_reports(self.ledger, self.cfg.mode, os.path.join(self.cfg.paths.data_dir, "reports"))
                 except Exception as e:  # noqa: BLE001 - reporting must never stop the bot
@@ -260,6 +269,7 @@ class App:
         if self.live_om:
             await self.live_om.cancel_all()
         self.ledger.kv_set("risk_state", self.guard.to_state())
+        self.ledger.kv_set("heartbeat", 0)  # stopped on purpose: show it at once
         for t in tasks:
             t.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
